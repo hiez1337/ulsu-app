@@ -10,15 +10,48 @@ import {
   Platform,
   ActivityIndicator,
   Alert,
+  Linking,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import * as Haptics from 'expo-haptics';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
+import appConfig from '../../app.json';
 import { Subgroup } from '../types';
 import { theme } from '../theme';
 
 export type ThemeMode = 'oled' | 'charcoal';
+
+type UpdateCheckState =
+  | { kind: 'idle' }
+  | { kind: 'up_to_date' }
+  | { kind: 'available'; tag: string; url: string }
+  | { kind: 'error'; message: string };
+
+const APP_VERSION = appConfig.expo.version;
+const RELEASES_API_URL = 'https://api.github.com/repos/hiez1337/ulsu-app/releases/latest';
+const RELEASES_PAGE_URL = 'https://github.com/hiez1337/ulsu-app/releases/latest';
+
+function parseSemver(version: string): [number, number, number] | null {
+  const match = version.trim().match(/^v?(\d+)(?:\.(\d+))?(?:\.(\d+))?/i);
+  if (!match) return null;
+  return [
+    Number(match[1]),
+    Number(match[2] ?? 0),
+    Number(match[3] ?? 0),
+  ];
+}
+
+function isNewerRelease(latestTag: string, currentVersion: string): boolean {
+  const latest = parseSemver(latestTag);
+  const current = parseSemver(currentVersion);
+  if (!latest || !current) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (latest[i] > current[i]) return true;
+    if (latest[i] < current[i]) return false;
+  }
+  return false;
+}
 
 export interface SettingsScreenProps {
   subgroup: Subgroup;
@@ -55,7 +88,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   const [localAutoDetectWeek, setLocalAutoDetectWeek] = useState(true);
   const [advanceReminder, setAdvanceReminder] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
-  const [refreshStatus, setRefreshStatus] = useState<string | null>(null);
+  const [updateState, setUpdateState] = useState<UpdateCheckState>({ kind: 'idle' });
   const isMountedRef = useRef<boolean>(true);
 
   const themeMode = propThemeMode ?? localThemeMode;
@@ -178,37 +211,68 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   // Real update check against repository releases
   const handleCheckUpdates = useCallback(async () => {
     Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
+
+    if (updateState.kind === 'available') {
+      try {
+        await Linking.openURL(updateState.url);
+      } catch (err) {
+        console.warn('Failed to open release URL:', err);
+      }
+      return;
+    }
+
     setIsRefreshing(true);
-    setRefreshStatus(null);
+    setUpdateState({ kind: 'idle' });
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 10000) : null;
 
     try {
-      const response = await fetch(
-        'https://api.github.com/repos/hiez1337/ulsu-app/releases/latest',
-        { headers: { 'User-Agent': 'ulsu-app' } }
-      );
+      const response = await fetch(RELEASES_API_URL, {
+        headers: {
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'ulsu-app',
+        },
+        signal: controller?.signal,
+      });
       if (!isMountedRef.current) return;
+
       if (response.ok) {
         const data = await response.json();
-        const latestTag = data.tag_name || '';
-        if (latestTag && latestTag !== 'v2.0.0-redesign' && latestTag !== 'v2.0.0') {
-          setRefreshStatus(`Доступно ${latestTag}`);
+        const latestTag = typeof data?.tag_name === 'string' ? data.tag_name.trim() : '';
+        const releaseUrl =
+          typeof data?.html_url === 'string' && data.html_url.startsWith('https://github.com/')
+            ? data.html_url
+            : RELEASES_PAGE_URL;
+
+        if (latestTag && isNewerRelease(latestTag, APP_VERSION)) {
+          setUpdateState({ kind: 'available', tag: latestTag, url: releaseUrl });
         } else {
-          setRefreshStatus('Актуально');
+          setUpdateState({ kind: 'up_to_date' });
         }
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+      } else if (response.status === 403 || response.status === 429) {
+        setUpdateState({ kind: 'error', message: 'Лимит GitHub' });
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
+      } else if (response.status === 404) {
+        setUpdateState({ kind: 'error', message: 'Нет релизов' });
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
       } else {
-        setRefreshStatus('Актуально');
+        setUpdateState({ kind: 'error', message: `Ошибка (${response.status})` });
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
       }
-      Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
     } catch {
       if (isMountedRef.current) {
-        setRefreshStatus('Офлайн');
+        setUpdateState({ kind: 'error', message: 'Офлайн' });
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Warning);
       }
     } finally {
+      if (timeoutId) clearTimeout(timeoutId);
       if (isMountedRef.current) {
         setIsRefreshing(false);
       }
     }
-  }, []);
+  }, [updateState]);
 
   // Reset / Change Group handler
   const handleResetGroupPress = useCallback(() => {
@@ -519,7 +583,11 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               disabled={isRefreshing}
               activeOpacity={0.65}
               accessibilityRole="button"
-              accessibilityLabel="Проверить обновления приложения"
+              accessibilityLabel={
+                updateState.kind === 'available'
+                  ? `Открыть релиз ${updateState.tag}`
+                  : 'Проверить обновления приложения'
+              }
             >
               <View style={styles.rowLabelGroup}>
                 <Ionicons
@@ -534,10 +602,22 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <View style={styles.refreshActionArea}>
                 {isRefreshing ? (
                   <ActivityIndicator size="small" color={theme.accent} />
-                ) : refreshStatus ? (
+                ) : updateState.kind === 'up_to_date' ? (
                   <View style={styles.refreshSuccessBadge}>
                     <Ionicons name="checkmark-circle" size={16} color={theme.success} />
-                    <Text style={styles.refreshSuccessText}>{refreshStatus}</Text>
+                    <Text style={styles.refreshSuccessText}>Актуально</Text>
+                  </View>
+                ) : updateState.kind === 'available' ? (
+                  <View style={styles.refreshAvailableBadge}>
+                    <Text style={styles.refreshAvailableText}>
+                      Скачать {updateState.tag}
+                    </Text>
+                    <Ionicons name="open-outline" size={14} color={theme.accent} />
+                  </View>
+                ) : updateState.kind === 'error' ? (
+                  <View style={styles.refreshErrorBadge}>
+                    <Ionicons name="alert-circle-outline" size={16} color={theme.warning} />
+                    <Text style={styles.refreshErrorText}>{updateState.message}</Text>
                   </View>
                 ) : (
                   <View style={styles.manualRefreshBtn}>
@@ -560,7 +640,7 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 <Text style={styles.rowTitle}>Версия приложения</Text>
               </View>
 
-              <Text style={styles.versionText}>v2.0.0 (Release)</Text>
+              <Text style={styles.versionText}>{`v${APP_VERSION} (Release)`}</Text>
             </View>
           </View>
         </View>
@@ -800,6 +880,30 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '600',
     color: theme.success,
+  },
+  refreshAvailableBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    backgroundColor: theme.accentLight,
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  refreshAvailableText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: theme.accent,
+  },
+  refreshErrorBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  refreshErrorText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: theme.warning,
   },
   manualRefreshBtn: {
     flexDirection: 'row',
