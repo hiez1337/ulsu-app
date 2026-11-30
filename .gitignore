@@ -67,3 +67,6 @@ Thumbs.db
 # generated native folders
 /ios
 /android
+
+# AI agent working artifacts
+.agents/teamwork/
